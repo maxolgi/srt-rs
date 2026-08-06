@@ -375,12 +375,13 @@ impl DuplexConnection {
                 .handle_shutdown_packet(now, self.settings.local_sockid),
             // neither--this exists just to keep the connection alive
             KeepAlive => {}
-            // TODO: case UMSG_CGWARNING: // 100 - Delay Warning
-            //            // One way packet delay is increasing, so decrease the sending rate
-            //            ControlTypes::DelayWarning?
-            CongestionWarning => todo!(),
-            // TODO: case UMSG_PEERERROR: // 1000 - An error has happened to the peer side
-            PeerError(_) => todo!(),
+            // CongestionWarning (spec §3.2.6): reserved for future use. The
+            // expected LiveCC response (slow down by 12.5%) isn't defined in
+            // the spec and isn't implemented. Log and ignore.
+            CongestionWarning => self.warn(now, "congestion_warning", &control),
+            // PeerError (spec §3.2.10): only used with FileCC, which this
+            // project does not implement. Log and ignore.
+            PeerError(err) => self.warn(now, "peer_error", &err),
             // TODO: case UMSG_EXT: // 0x7FFF - reserved and user defined messages
             Srt(s) => self.handle_srt_control_packet(now, s),
         }
@@ -402,7 +403,7 @@ impl DuplexConnection {
             KeyRefreshResponse(keying_material) => {
                 self.sender().handle_key_refresh_response(keying_material)
             }
-            _ => unimplemented!("{:?}", pack),
+            _ => self.warn(now, "unhandled_srt_control", &pack),
         }
     }
 
