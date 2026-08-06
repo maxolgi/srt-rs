@@ -267,7 +267,12 @@ bitflags! {
         const PACKET_FILTER = 0x80;
 
         // currently implemented flags
-        const SUPPORTED = Self::TSBPDSND.bits() | Self::TSBPDRCV.bits() | Self::HAICRYPT.bits() | Self::REXMITFLG.bits();
+        const SUPPORTED = Self::TSBPDSND.bits()
+            | Self::TSBPDRCV.bits()
+            | Self::HAICRYPT.bits()
+            | Self::REXMITFLG.bits()
+            | Self::TLPKTDROP.bits()
+            | Self::NAKREPORT.bits();
     }
 }
 
