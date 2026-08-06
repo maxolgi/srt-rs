@@ -2,6 +2,17 @@ use web_time::Instant;
 
 use crate::packet::{TimeSpan, TimeStamp};
 
+/// Timestamp ↔ Instant mapping with drift correction.
+///
+/// The sender's `TimeStamp` (32-bit µs) wraps every ~71.6 minutes (2^32 µs).
+/// The spec (draft-sharabayko-srt-00 §4.5.1) describes an explicit periodic
+/// `TsbpdTimeBase += MAX_TIMESTAMP + 1` adjustment. This implementation handles
+/// wraps **implicitly** via `TimeStamp = Wrapping<u32>` modular arithmetic:
+/// `reference_ts` is kept near the current timestamp domain by periodic
+/// `adjust()` calls (every ~10 ms via the ACK/ACKACK cycle), so the wrapping
+/// subtraction `timestamp - reference_ts` always produces the correct small
+/// `TimeSpan`. No explicit wrap-period logic is needed. The peer idle timeout
+/// (~16 s) fires long before any 35-minute half-range `i32` ambiguity.
 #[derive(Copy, Clone, Debug)]
 pub struct TimeBase {
     // this field is only here for diagnostics and debugging
