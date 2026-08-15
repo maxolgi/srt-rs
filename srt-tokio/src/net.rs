@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     convert::TryFrom,
     error,
     fmt::{Debug, Display, Formatter},
@@ -60,7 +61,21 @@ pub struct PacketSocket {
     socket: Arc<UdpSocket>,
     stream: Option<mpsc::Receiver<ReceivePacketResult>>,
     buffer: BytesMut,
+    // Batched-receive state: packets drained from the socket but not yet
+    // handed to the caller. Without this, every `receive()` costs an
+    // epoll wakeup + recvfrom syscall + parse — measured to cap a
+    // multi-publisher listener at ~33k pkt/s aggregate (the run_loop is a
+    // single task). Draining up to RECV_BATCH_MAX packets per wakeup and
+    // serving them from this queue amortizes the per-packet syscall cost.
+    pending: VecDeque<ReceivePacketResult>,
+    // Cached so `parse` doesn't issue a getsockname syscall per packet.
+    local_addr_cache: Option<SocketAddr>,
 }
+
+// Upper bound on packets drained from the socket in a single wakeup. Large
+// enough to amortize wakeups at live-streaming rates (~20k pkt/s), small
+// enough to yield back to the runtime promptly.
+const RECV_BATCH_MAX: usize = 64;
 
 impl PacketSocket {
     pub fn from_socket(socket: Arc<UdpSocket>, buffer_capacity: usize) -> Self {
@@ -68,6 +83,8 @@ impl PacketSocket {
             socket,
             stream: None,
             buffer: BytesMut::with_capacity(buffer_capacity),
+            pending: VecDeque::new(),
+            local_addr_cache: None,
         }
     }
 
@@ -82,6 +99,8 @@ impl PacketSocket {
                 socket: self.socket.clone(),
                 stream: Some(packet_receiver),
                 buffer: BytesMut::with_capacity(self.buffer.capacity()),
+                pending: VecDeque::new(),
+                local_addr_cache: self.local_addr_cache,
             },
         )
     }
@@ -107,21 +126,47 @@ impl PacketSocket {
 
     async fn socket_receive(&mut self) -> ReceivePacketResult {
         loop {
+            if let Some(packet) = self.pending.pop_front() {
+                return packet;
+            }
             self.socket.readable().await?;
+            self.drain_socket_batch();
+        }
+    }
+
+    // Drain up to RECV_BATCH_MAX packets from the socket into `pending`.
+    // WouldBlock terminates the batch; other receive errors are queued so
+    // the caller observes them in packet order.
+    fn drain_socket_batch(&mut self) {
+        for _ in 0..RECV_BATCH_MAX {
             self.buffer.clear();
-            return match self.socket.try_recv_buf_from(&mut self.buffer) {
-                Ok((size, from)) => self.parse(size, from),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                Err(e) => Err(e.into()),
-            };
+            match self.socket.try_recv_buf_from(&mut self.buffer) {
+                Ok((size, from)) => match self.parse(size, from) {
+                    Ok(packet) => self.pending.push_back(Ok(packet)),
+                    Err(e) => {
+                        self.pending.push_back(Err(e));
+                        break;
+                    }
+                },
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    self.pending.push_back(Err(e.into()));
+                    break;
+                }
+            }
         }
     }
 
     fn parse(&mut self, size: usize, from: SocketAddr) -> ReceivePacketResult {
-        let packet = Packet::parse(
-            &mut Cursor::new(&self.buffer[0..size]),
-            self.socket.local_addr()?.is_ipv6(),
-        )?;
+        let is_ipv6 = match self.local_addr_cache {
+            Some(addr) => addr.is_ipv6(),
+            None => {
+                let addr = self.socket.local_addr()?;
+                self.local_addr_cache = Some(addr);
+                addr.is_ipv6()
+            }
+        };
+        let packet = Packet::parse(&mut Cursor::new(&self.buffer[0..size]), is_ipv6)?;
         Ok((packet, from))
     }
 }
